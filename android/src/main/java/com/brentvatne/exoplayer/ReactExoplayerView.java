@@ -908,6 +908,17 @@ public class ReactExoplayerView extends FrameLayout implements
                 .setBandwidthMeter(bandwidthMeter)
                 .setLoadControl(loadControl)
                 .setMediaSourceFactory(mediaSourceFactory)
+                // Media3 1.9 ends a player it thinks is stuck with ERROR_CODE_TIMEOUT, which 1.8 and
+                // earlier never did: 10 min of buffering (disableDisconnectError waits as long as it
+                // takes), 10 s playing without progress, 60 s past the declared duration, 10 min
+                // suppressed. All four are off, as before 1.9 (ported from upstream v7, 3c0fd6de).
+                // With any check off Media3 also turns its wake lock off unless the wake mode is set,
+                // so keep the CPU awake while playing (WAKE_LOCK is merged from Media3's manifest).
+                .setStuckBufferingDetectionTimeoutMs(Integer.MAX_VALUE)
+                .setStuckPlayingDetectionTimeoutMs(Integer.MAX_VALUE)
+                .setStuckPlayingNotEndingTimeoutMs(Integer.MAX_VALUE)
+                .setStuckSuppressedDetectionTimeoutMs(Integer.MAX_VALUE)
+                .setWakeMode(C.WAKE_MODE_LOCAL)
                 .build();
         ReactNativeVideoManager.Companion.getInstance().onInstanceCreated(instanceId, player);
         refreshDebugState();
@@ -1711,24 +1722,29 @@ public class ReactExoplayerView extends FrameLayout implements
             if (source.getContentStartTime() != -1) {
                 ExecutorService es = Executors.newSingleThreadExecutor();
                 es.execute(() -> {
-                    // To prevent ANRs caused by getVideoTrackInfo we run this on a different thread and notify the player only when we're done
-                    final ArrayList<VideoTrack> manifestTracks = getVideoTrackInfoFromManifest();
-                    // The rest reads the player and updates views, so it goes back to the main thread.
-                    mainHandler.post(() -> {
-                        if (player == null) return;
-                        ArrayList<VideoTrack> videoTracks = manifestTracks;
-                        if (videoTracks != null) {
-                            isUsingContentResolution = true;
-                        } else {
-                            // No representation matches contentStartTime (a VOD manifest, for example):
-                            // report the player's own tracks, as without contentStartTime.
-                            videoTracks = getVideoTrackInfo();
-                        }
-                        eventEmitter.onVideoLoad.invoke(duration, currentPosition, width, height,
-                                audioTracks, textTracks, videoTracks, trackId);
+                    try {
+                        // To prevent ANRs caused by getVideoTrackInfo we run this on a different thread and notify the player only when we're done
+                        final ArrayList<VideoTrack> manifestTracks = getVideoTrackInfoFromManifest();
+                        // The rest reads the player and updates views, so it goes back to the main thread.
+                        mainHandler.post(() -> {
+                            if (player == null) return;
+                            ArrayList<VideoTrack> videoTracks = manifestTracks;
+                            if (videoTracks != null) {
+                                isUsingContentResolution = true;
+                                markSelectedVideoTrack(videoTracks, getTrackRendererIndex(C.TRACK_TYPE_VIDEO));
+                            } else {
+                                // No representation matches contentStartTime (a VOD manifest, for example):
+                                // report the player's own tracks, as without contentStartTime.
+                                videoTracks = getVideoTrackInfo();
+                            }
+                            eventEmitter.onVideoLoad.invoke(duration, currentPosition, width, height,
+                                    audioTracks, textTracks, videoTracks, trackId);
 
-                        updateSubtitleButtonVisibility();
-                    });
+                            updateSubtitleButtonVisibility();
+                        });
+                    } finally {
+                        es.shutdown();
+                    }
                 });
                 return;
             }
@@ -1820,7 +1836,61 @@ public class ReactExoplayerView extends FrameLayout implements
                 }
             }
         }
+        markSelectedVideoTrack(videoTracks, index);
         return videoTracks;
+    }
+
+    /**
+     * Sets `selected` on the video track that is playing, as the docs say. Membership of the track
+     * selection does not tell that: on an adaptive stream the selection holds every rendition, so
+     * the rendition comes from the renderer's current format, and from the selection's current
+     * format until the first frame. The formats are compared with what the tracks report, because
+     * the renderer's format can be a copy with more fields filled in.
+     */
+    private void markSelectedVideoTrack(List<VideoTrack> videoTracks, int videoRendererIndex) {
+        if (player == null || videoTracks.isEmpty()) {
+            return;
+        }
+        Format selectionFormat = null;
+        if (videoRendererIndex != C.INDEX_UNSET) {
+            TrackSelection selection = player.getCurrentTrackSelections().get(videoRendererIndex);
+            if (selection instanceof ExoTrackSelection) {
+                selectionFormat = ((ExoTrackSelection) selection).getSelectedFormat();
+            }
+        }
+        for (Format active : new Format[] { player.getVideoFormat(), selectionFormat }) {
+            VideoTrack playing = findVideoTrack(videoTracks, active);
+            if (playing != null) {
+                playing.setSelected(true);
+                return;
+            }
+        }
+    }
+
+    private static VideoTrack findVideoTrack(List<VideoTrack> videoTracks, Format format) {
+        if (format == null) {
+            return null;
+        }
+        int width = format.width == Format.NO_VALUE ? 0 : format.width;
+        int height = format.height == Format.NO_VALUE ? 0 : format.height;
+        int bitrate = format.bitrate == Format.NO_VALUE ? 0 : format.bitrate;
+        for (VideoTrack track : videoTracks) {
+            if (format.id != null && format.id.equals(track.getTrackId())
+                    && track.getWidth() == width && track.getHeight() == height) {
+                return track;
+            }
+        }
+        for (VideoTrack track : videoTracks) {
+            if (track.getWidth() == width && track.getHeight() == height && track.getBitrate() == bitrate) {
+                return track;
+            }
+        }
+        for (VideoTrack track : videoTracks) {
+            if (format.id != null && format.id.equals(track.getTrackId())) {
+                return track;
+            }
+        }
+        return videoTracks.size() == 1 ? videoTracks.get(0) : null;
     }
 
     @WorkerThread
@@ -1881,12 +1951,14 @@ public class ReactExoplayerView extends FrameLayout implements
         try {
             ArrayList<VideoTrack> results = result.get(3000, TimeUnit.MILLISECONDS);
             if (results == null && retryCount < 1) {
-                return this.getVideoTrackInfoFromManifest(++retryCount);
+                return this.getVideoTrackInfoFromManifest(retryCount + 1);
             }
-            es.shutdown();
             return results;
         } catch (Exception e) {
             DebugLog.w(TAG, "error in getVideoTrackInfoFromManifest handling request:" + e.getMessage());
+        } finally {
+            result.cancel(true);
+            es.shutdownNow();
         }
 
         return null;

@@ -36,7 +36,10 @@ class ExoPlayerView @JvmOverloads constructor(context: Context, attrs: Attribute
     private val playerView = PlayerView(context).apply {
         layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         setShutterBackgroundColor(Color.TRANSPARENT)
-        useController = true
+        // Off until setUseController(true) (upstream #5353): PlayerView shows its controller when
+        // prepare() changes the state of a paused player, before the `controls` prop is applied,
+        // so controls={false} briefly reported the native controls as shown (#5327).
+        useController = false
         controllerAutoShow = true
         controllerHideOnTouch = true
         controllerShowTimeoutMs = 5000

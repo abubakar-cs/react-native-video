@@ -23,6 +23,10 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     private var _videoLoadStarted = false
 
     private var _pendingSeek = false
+    /// Seeks of `_seekingItem` that have not completed, and the paused state to set once they have
+    private var _seeksInFlight = 0
+    private var _pausedAfterSeek = false
+    private weak var _seekingItem: AVPlayerItem?
     private var _pendingSeekTime: Float = 0.0
     private var _lastSeekTime: Float = 0.0
 
@@ -55,6 +59,11 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     private var _fullscreenAutorotate = true
     private var _fullscreenOrientation: String = "all"
     private var _fullscreenPlayerPresented = false
+
+    /// Where the fullscreen transition is, as told to JS. Our own code, AVKit's delegate and the
+    /// controller's viewDidDisappear all report the same transition, each event is sent once.
+    private enum FullscreenState { case inline, presenting, presented, dismissing }
+    private var _fullscreenState = FullscreenState.inline
     private var _filterName: String!
     private var _filterEnabled = false
     private var _presentingViewController: UIViewController?
@@ -584,7 +593,8 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
                 drmParams: source.drm,
                 reactTag: reactTag,
                 onVideoError: onVideoError,
-                onGetLicense: onGetLicense
+                // JS always sets onGetLicense; the source's drm says whether it has a getLicense
+                onGetLicense: source.drm.useExternalGetLicense ? onGetLicense : nil
             )
         }
 
@@ -770,7 +780,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     }
 
     func playerItemPrepareText(source: VideoSource, asset: AVAsset!, assetOptions: NSDictionary?, uri: String) async -> AVPlayerItem {
-        if source.textTracks.isEmpty == true || uri.hasSuffix(".m3u8") {
+        if source.textTracks.isEmpty == true || RCTVideoUtils.isHLS(uri: uri, type: source.type) {
             return await self.playerItemPropegateMetadata(AVPlayerItem(asset: asset))
         }
 
@@ -922,6 +932,14 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
 
     @objc
     func setPaused(_ paused: Bool) {
+        // Asked for while a seek is running: this, not the state before the seek, comes after it
+        if _seeksInFlight > 0 {
+            _pausedAfterSeek = paused
+        }
+        applyPaused(paused)
+    }
+
+    private func applyPaused(_ paused: Bool) {
         if paused {
             if _adPlaying {
                 #if USE_GOOGLE_IMA
@@ -960,22 +978,38 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
             return
         }
 
+        // A seek of an earlier item may never complete
+        if _seekingItem !== item {
+            _seekingItem = item
+            _seeksInFlight = 0
+        }
         // The seek pauses the player itself; with controls that pause must not turn into `paused`
-        let wasPaused = _paused
-        RCTPlayerOperations.seek(
+        if _seeksInFlight == 0 {
+            _pausedAfterSeek = _paused
+        }
+        _seeksInFlight += 1
+        let started = RCTPlayerOperations.seek(
             player: player,
             playerItem: item,
-            paused: wasPaused,
+            paused: _pausedAfterSeek,
             seekTime: time.floatValue,
             seekTolerance: tolerance.floatValue
         ) { [weak self] (_: Bool) in
             guard let self else { return }
 
             self._playerObserver.addTimeObserverIfNotSet()
-            self.setPaused(wasPaused)
+            if self._seekingItem === item {
+                self._seeksInFlight -= 1
+                if self._seeksInFlight == 0 {
+                    self.applyPaused(self._pausedAfterSeek)
+                }
+            }
             self.onVideoSeek?(["currentTime": NSNumber(value: Float(CMTimeGetSeconds(item.currentTime()))),
                                "seekTime": time,
                                "target": self.reactTag as Any])
+        }
+        if !started {
+            _seeksInFlight -= 1
         }
 
         _pendingSeek = false
@@ -1094,7 +1128,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
         setResizeMode(_resizeMode)
         setRepeat(_repeat)
         setControls(_controls)
-        setPaused(_paused)
+        applyPaused(_paused)
         setAllowsExternalPlayback(_allowsExternalPlayback)
 
         AudioSessionManager.shared.playerPropertiesChanged(view: self)
@@ -1173,7 +1207,8 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
             if viewController != nil {
                 _presentingViewController = viewController
 
-                self.onVideoFullscreenPlayerWillPresent?(["target": reactTag as Any])
+                _fullscreenState = .inline
+                handleWillEnterFullScreen()
 
                 if let playerViewController = _playerViewController {
                     if _controls {
@@ -1201,7 +1236,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
                             }
                         }
 
-                        self.onVideoFullscreenPlayerDidPresent?(["target": self.reactTag as Any])
+                        self.handleDidEnterFullScreen()
                     })
                 }
             }
@@ -1266,6 +1301,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
 
     func createPlayerViewController(player: AVPlayer) -> RCTVideoPlayerViewController {
         let viewController = RCTVideoPlayerViewController()
+        _fullscreenState = .inline
         viewController.showsPlaybackControls = self._controls
         #if !os(tvOS)
             viewController.updatesNowPlayingInfoCenter = false
@@ -1377,9 +1413,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     func videoPlayerViewControllerWillDismiss(playerViewController: AVPlayerViewController) {
         if _playerViewController == playerViewController
             && _fullscreenPlayerPresented,
-           let onVideoFullscreenPlayerWillDismiss {
+           onVideoFullscreenPlayerWillDismiss != nil {
             _playerObserver.removePlayerViewControllerObservers()
-            onVideoFullscreenPlayerWillDismiss(["target": reactTag as Any])
+            handleWillExitFullScreen()
         }
     }
 
@@ -1389,9 +1425,15 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
             _presentingViewController = nil
             _playerViewController = nil
             _playerObserver.playerViewController = nil
+            // before applyModifiers(), which may create the next controller
+            handleDidExitFullScreen()
             self.applyModifiers()
 
-            onVideoFullscreenPlayerDidDismiss?(["target": reactTag as Any])
+            // A new inline controller draws nothing for a video that has already ended until the player seeks.
+            if _controls, _seeksInFlight == 0, let _player, let item = _player.currentItem, item.duration.isNumeric,
+               item.currentTime() >= item.duration {
+                _player.seek(to: item.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+            }
         }
     }
 
@@ -1777,7 +1819,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     func handleVolumeChange(player: AVPlayer, change: NSKeyValueObservedChange<Float>) {
         guard let _player, onVolumeChange != nil else { return }
 
-        if player.rate == change.oldValue && change.oldValue != nil {
+        if player.volume == change.oldValue && change.oldValue != nil {
             return
         }
 
@@ -1811,18 +1853,42 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     }
 
     func handleWillEnterFullScreen() {
+        guard _fullscreenState == .inline || _fullscreenState == .dismissing else { return }
+        _fullscreenState = .presenting
         self.onVideoFullscreenPlayerWillPresent?(["target": self.reactTag as Any])
     }
 
     func handleDidEnterFullScreen() {
+        guard _fullscreenState == .inline || _fullscreenState == .presenting else { return }
+        _fullscreenState = .presented
         self.onVideoFullscreenPlayerDidPresent?(["target": self.reactTag as Any])
     }
 
     func handleWillExitFullScreen() {
+        guard _fullscreenState == .presenting || _fullscreenState == .presented else { return }
+        _fullscreenState = .dismissing
         self.onVideoFullscreenPlayerWillDismiss?(["target": self.reactTag as Any])
     }
 
+    func handleFullScreenTransitionCancelled() {
+        // UIKit may leave the window of a cancelled transition without user interaction
+        if let window = _playerViewController?.view.window, !window.isUserInteractionEnabled {
+            window.isUserInteractionEnabled = true
+        }
+
+        // JS was told that a transition started: tell it that the player is back where it was
+        if _fullscreenState == .presenting {
+            handleWillExitFullScreen()
+            handleDidExitFullScreen()
+        } else if _fullscreenState == .dismissing {
+            handleWillEnterFullScreen()
+            handleDidEnterFullScreen()
+        }
+    }
+
     func handleDidExitFullScreen() {
+        guard _fullscreenState != .inline else { return }
+        _fullscreenState = .inline
         self.onVideoFullscreenPlayerDidDismiss?(["target": self.reactTag as Any])
     }
 
