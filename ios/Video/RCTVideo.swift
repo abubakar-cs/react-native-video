@@ -1,10 +1,10 @@
 import AVFoundation
 import AVKit
 import Foundation
+import React
 #if USE_GOOGLE_IMA
     import GoogleInteractiveMediaAds
 #endif
-import React
 
 // MARK: - RCTVideo
 
@@ -26,7 +26,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     private var _pendingSeekTime: Float = 0.0
     private var _lastSeekTime: Float = 0.0
 
-    /* For sending videoProgress events */
+    /** For sending videoProgress events */
     private var _controls = false
 
     /* Keep track of any modifiers, need to be applied after each play */
@@ -65,7 +65,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     private var _lastBitrate = -2.0
     private var _enterPictureInPictureOnLeave = false {
         didSet {
-            if isPictureInPictureActive() { return }
+            if isPictureInPictureActive() {
+                return
+            }
             if _enterPictureInPictureOnLeave {
                 initPictureinPicture()
             } else {
@@ -85,9 +87,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     /* IMA Ads */
     #if USE_GOOGLE_IMA
         private var _imaAdsManager: RCTIMAAdsManager!
-        /* Playhead used by the SDK to track content video progress and insert mid-rolls. */
+        /** Playhead used by the SDK to track content video progress and insert mid-rolls. */
         private var _contentPlayhead: IMAAVPlayerContentPlayhead?
-        /* The reference of your video player for the IMA DAI SDK to monitor playback and handle timed metadata */
+        /** The reference of your video player for the IMA DAI SDK to monitor playback and handle timed metadata */
         private var _imaVideoDisplay: IMAAVPlayerVideoDisplay?
     #endif
     private var _didRequestAds = false
@@ -215,7 +217,11 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
         super.init(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
         ReactNativeVideoManager.shared.registerView(newInstance: self)
         #if USE_GOOGLE_IMA
-            _imaAdsManager = RCTIMAAdsManager(video: self, isPictureInPictureActive: isPictureInPictureActive)
+            // A method reference here would capture self strongly: RCTVideo -> RCTIMAAdsManager -> closure -> RCTVideo,
+            // so the view never deallocated and deinit never released the ads (#4866).
+            _imaAdsManager = RCTIMAAdsManager(video: self, isPictureInPictureActive: { [weak self] in
+                self?.isPictureInPictureActive() ?? false
+            })
         #endif
 
         _eventDispatcher = eventDispatcher
@@ -295,7 +301,11 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     required init?(coder aDecoder: NSCoder) {
         super.init(coder: aDecoder)
         #if USE_GOOGLE_IMA
-            _imaAdsManager = RCTIMAAdsManager(video: self, isPictureInPictureActive: isPictureInPictureActive)
+            // A method reference here would capture self strongly: RCTVideo -> RCTIMAAdsManager -> closure -> RCTVideo,
+            // so the view never deallocated and deinit never released the ads (#4866).
+            _imaAdsManager = RCTIMAAdsManager(video: self, isPictureInPictureActive: { [weak self] in
+                self?.isPictureInPictureActive() ?? false
+            })
         #endif
     }
 
@@ -358,7 +368,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     @objc
     func applicationWillResignActive(notification _: NSNotification!) {
         let isExternalPlaybackActive = getIsExternalPlaybackActive()
-        if _playInBackground || _playWhenInactive || !_isPlaying || isExternalPlaybackActive { return }
+        if _playInBackground || _playWhenInactive || !_isPlaying || isExternalPlaybackActive {
+            return
+        }
 
         _player?.pause()
         _player?.rate = 0.0
@@ -367,7 +379,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     @objc
     func applicationDidBecomeActive(notification _: NSNotification!) {
         let isExternalPlaybackActive = getIsExternalPlaybackActive()
-        if _playInBackground || _playWhenInactive || !_isPlaying || isExternalPlaybackActive { return }
+        if _playInBackground || _playWhenInactive || !_isPlaying || isExternalPlaybackActive {
+            return
+        }
 
         // Resume the player or any other tasks that should continue when the app becomes active.
         _player?.play()
@@ -381,7 +395,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
             _player?.rate = _rate
         }
         let isExternalPlaybackActive = getIsExternalPlaybackActive()
-        if !_playInBackground || isExternalPlaybackActive || isPictureInPictureActive() { return }
+        if !_playInBackground || isExternalPlaybackActive || isPictureInPictureActive() {
+            return
+        }
         // Needed to play sound in background. See https://developer.apple.com/library/ios/qa/qa1668/_index.html
         _playerLayer?.player = nil
         _playerViewController?.player = nil
@@ -397,7 +413,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     @objc
     func screenWillLock() {
         let isActiveBackgroundPip = isPictureInPictureActive() && UIApplication.shared.applicationState != .active
-        if _playInBackground || !_isPlaying || !isActiveBackgroundPip { return }
+        if _playInBackground || !_isPlaying || !isActiveBackgroundPip {
+            return
+        }
 
         _player?.pause()
         _player?.rate = 0.0
@@ -406,7 +424,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     @objc
     func screenDidUnlock() {
         let isActiveBackgroundPip = isPictureInPictureActive() && UIApplication.shared.applicationState != .active
-        if _paused || !isActiveBackgroundPip { return }
+        if _paused || !isActiveBackgroundPip {
+            return
+        }
 
         _player?.play()
         _player?.rate = _rate
@@ -466,7 +486,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
                 "currentTime": currentTimeSecs,
                 "playableDuration": RCTVideoUtils.calculatePlayableDuration(_player, withSource: _source),
                 "atValue": currentTime?.value ?? .zero,
-                "currentPlaybackTime": NSNumber(value: Double(currentPlaybackTime?.timeIntervalSince1970 ?? 0 * 1000)).int64Value,
+                "currentPlaybackTime": NSNumber(value: (currentPlaybackTime?.timeIntervalSince1970 ?? 0) * 1000).int64Value,
                 "target": reactTag as Any,
                 "seekableDuration": RCTVideoUtils.calculateSeekableDuration(_player),
             ])
@@ -475,6 +495,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
 
     var isSetSourceOngoing = false
     var nextSource: NSDictionary?
+    private var sourceRequestId: UInt = 0
 
     func applyNextSource() {
         if self.nextSource != nil {
@@ -484,6 +505,17 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
             self.nextSource = nil
             self.setSrc(nextSrc)
         }
+    }
+
+    private func shouldProcessSourceRequest(_ requestId: UInt) -> Bool {
+        guard requestId == sourceRequestId else {
+            if nextSource != nil {
+                isSetSourceOngoing = false
+                applyNextSource()
+            }
+            return false
+        }
+        return true
     }
 
     // MARK: - Player and source
@@ -659,6 +691,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
 
     @objc
     func setSrc(_ source: NSDictionary!) {
+        sourceRequestId &+= 1
+        let requestId = sourceRequestId
+
         if self.isSetSourceOngoing || self.nextSource != nil {
             DebugLog("setSrc buffer request")
             // Clearing the current item stops Picture-in-Picture (PiP is tied to the player layer).
@@ -672,6 +707,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
         self.isSetSourceOngoing = true
 
         let initializeSource = {
+            guard self.shouldProcessSourceRequest(requestId) else { return }
             self._source = VideoSource(source)
 
             #if USE_GOOGLE_IMA
@@ -707,13 +743,14 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
             RCTVideoUtils.delay { [weak self] in
                 do {
                     guard let self else { throw NSError(domain: "", code: 0, userInfo: nil) }
+                    guard self.shouldProcessSourceRequest(requestId) else { return }
 
                     let playerItem = try await self.preparePlayerItem()
+                    guard self.shouldProcessSourceRequest(requestId) else { return }
                     try await self.setupPlayer(playerItem: playerItem)
                 } catch {
-                    DebugLog("An error occurred: \(error.localizedDescription)")
-
-                    if let self {
+                    if let self, self.shouldProcessSourceRequest(requestId) {
+                        DebugLog("An error occurred: \(error.localizedDescription)")
                         self.onVideoError?(["error": error.localizedDescription])
                         self.isSetSourceOngoing = false
                         self.applyNextSource()
@@ -894,20 +931,18 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
                 _player?.pause()
                 _player?.rate = 0.0
             }
+        } else if _adPlaying {
+            #if USE_GOOGLE_IMA
+                _imaAdsManager.getAdsManager()?.resume()
+            #endif
         } else {
-            if _adPlaying {
-                #if USE_GOOGLE_IMA
-                    _imaAdsManager.getAdsManager()?.resume()
-                #endif
+            if #available(iOS 10.0, *), !_automaticallyWaitsToMinimizeStalling {
+                _player?.playImmediately(atRate: _rate)
             } else {
-                if #available(iOS 10.0, *), !_automaticallyWaitsToMinimizeStalling {
-                    _player?.playImmediately(atRate: _rate)
-                } else {
-                    _player?.play()
-                    _player?.rate = _rate
-                }
+                _player?.play()
                 _player?.rate = _rate
             }
+            _player?.rate = _rate
         }
 
         _paused = paused
@@ -925,17 +960,19 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
             return
         }
 
+        // The seek pauses the player itself; with controls that pause must not turn into `paused`
+        let wasPaused = _paused
         RCTPlayerOperations.seek(
             player: player,
             playerItem: item,
-            paused: _paused,
+            paused: wasPaused,
             seekTime: time.floatValue,
             seekTolerance: tolerance.floatValue
         ) { [weak self] (_: Bool) in
             guard let self else { return }
 
             self._playerObserver.addTimeObserverIfNotSet()
-            self.setPaused(self._paused)
+            self.setPaused(wasPaused)
             self.onVideoSeek?(["currentTime": NSNumber(value: Float(CMTimeGetSeconds(item.currentTime()))),
                                "seekTime": time,
                                "target": self.reactTag as Any])
@@ -1340,7 +1377,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     func videoPlayerViewControllerWillDismiss(playerViewController: AVPlayerViewController) {
         if _playerViewController == playerViewController
             && _fullscreenPlayerPresented,
-            let onVideoFullscreenPlayerWillDismiss {
+           let onVideoFullscreenPlayerWillDismiss {
             _playerObserver.removePlayerViewControllerObservers()
             onVideoFullscreenPlayerWillDismiss(["target": reactTag as Any])
         }
@@ -1463,6 +1500,17 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
     // MARK: - Lifecycle
 
     override func removeFromSuperview() {
+        // Cancel a setSrc that is still in flight. Otherwise it completes after this
+        // teardown and creates a new AVPlayer for a view that is gone, and that view and
+        // player are never released (#3567). setupPlayer() already returns early when
+        // isSetSourceOngoing is false.
+        isSetSourceOngoing = false
+        nextSource = nil
+        #if USE_GOOGLE_IMA
+            // Stop ads together with the rest of playback (#3722, #4866). The manager itself is kept,
+            // because other code paths still call into it after removal (#3911).
+            _imaAdsManager.releaseAds()
+        #endif
         self._player?.replaceCurrentItem(with: nil)
         if let player = _player {
             player.pause()
@@ -1484,6 +1532,13 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
         _drmManager = nil
         _playerObserver.clearPlayer()
 
+        // AVPictureInPictureController(playerLayer:) holds a strong reference to
+        // the AVPlayerLayer, and the layer holds the AVPlayer, so tear PiP down
+        // with the rest of the playback state instead of leaving both alive
+        // until this view deallocates.
+        _pip?.deinitPipController()
+        _pip = nil
+        _playerLayer?.player = nil
         self.removePlayerLayer()
 
         if let _playerViewController {
@@ -1537,7 +1592,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
         ])
     }
 
-    // When timeMetadata is read the event onTimedMetadata is triggered
+    /// When timeMetadata is read the event onTimedMetadata is triggered
     func handleTimeMetadataChange(timedMetadata: [AVMetadataItem]) {
         guard onTimedMetadata != nil else { return }
 
@@ -1557,7 +1612,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
         ])
     }
 
-    // Handle player item status change.
+    /// Handle player item status change.
     func handlePlayerItemStatusChange(playerItem _: AVPlayerItem, change _: NSKeyValueObservedChange<AVPlayerItem.Status>) {
         guard let _playerItem else {
             return
@@ -1576,17 +1631,15 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
             return nil
         }
         // Map each enumerated pair to include the index in the json dictionary
-        let mappedTracks = tracks.enumerated().compactMap { index, track -> NSDictionary? in
+        return tracks.enumerated().compactMap { index, track -> NSDictionary? in
             guard let json = track.json?.mutableCopy() as? NSMutableDictionary else { return nil }
             json["index"] = index // Insert the index into the json dictionary
             return json
         }
-        return mappedTracks
     }
 
     func handleReadyToPlay() {
-        guard let _playerItem else { return }
-        guard let source = _source else { return }
+        guard let _playerItem, let source = _source else { return }
         Task {
             if self._pendingSeek {
                 self.setSeek(NSNumber(value: self._pendingSeekTime), NSNumber(value: 100))
@@ -1680,7 +1733,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
         }
     }
 
-    // Continue playing (or not if paused) after being paused due to hitting an unbuffered zone.
+    /// Continue playing (or not if paused) after being paused due to hitting an unbuffered zone.
     func handlePlaybackLikelyToKeepUp(playerItem _: AVPlayerItem, change _: NSKeyValueObservedChange<Bool>) {
         if _isBuffering {
             _isBuffering = false
@@ -1751,11 +1804,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
 
         guard let bounds = RCTVideoUtils.getCurrentWindow()?.bounds else { return }
 
-        if !oldRect!.equalTo(newRect!) {
-            if let reactVC = self.reactViewController() {
-                reactVC.view.frame = bounds
-                reactVC.view.setNeedsLayout()
-            }
+        if !oldRect!.equalTo(newRect!), let reactVC = self.reactViewController() {
+            reactVC.view.frame = bounds
+            reactVC.view.setNeedsLayout()
         }
     }
 
@@ -1837,12 +1888,8 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
 
     @objc
     func handleAVPlayerAccess(notification: NSNotification!) {
-        guard onVideoBandwidthUpdate != nil else { return }
-
-        guard let accessLog = (notification.object as? AVPlayerItem)?.accessLog() else {
-            return
-        }
-        guard let lastEvent = accessLog.events.last else { return }
+        guard onVideoBandwidthUpdate != nil, let accessLog = (notification.object as? AVPlayerItem)?.accessLog(),
+              let lastEvent = accessLog.events.last else { return }
         if lastEvent.indicatedBitrate != _lastBitrate {
             _lastBitrate = lastEvent.indicatedBitrate
             onVideoBandwidthUpdate?(["bitrate": _lastBitrate, "target": reactTag as Any])
@@ -1908,10 +1955,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
                 initPictureinPicture()
             }
 
-            if _pip?._pipController == nil, let playerViewController = _playerViewController, _controls {
-                if let existingPlayerLayer = findPlayerLayer(in: playerViewController.view) {
-                    _pip?.setupPipController(existingPlayerLayer)
-                }
+            if _pip?._pipController == nil, let playerViewController = _playerViewController, _controls,
+               let existingPlayerLayer = findPlayerLayer(in: playerViewController.view) {
+                _pip?.setupPipController(existingPlayerLayer)
             }
 
             _pip?.enterPictureInPicture()
@@ -1932,7 +1978,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate, RCTPlayerObserverH
         }
     }
 
-    // Workaround for #3418 - https://github.com/TheWidlarzGroup/react-native-video/issues/3418#issuecomment-2043508862
+    /// Workaround for #3418 - https://github.com/TheWidlarzGroup/react-native-video/issues/3418#issuecomment-2043508862
     @objc
     func setOnClick(_: Any) {}
 }

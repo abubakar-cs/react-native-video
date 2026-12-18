@@ -63,6 +63,8 @@ import androidx.media3.datasource.HttpDataSource;
 import androidx.media3.exoplayer.DefaultLoadControl;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.exoplayer.LoadControl;
+import androidx.media3.exoplayer.analytics.PlayerId;
 import androidx.media3.exoplayer.dash.DashMediaSource;
 import androidx.media3.exoplayer.dash.DashUtil;
 import androidx.media3.exoplayer.dash.DefaultDashChunkSource;
@@ -97,6 +99,7 @@ import androidx.media3.exoplayer.trackselection.MappingTrackSelector;
 import androidx.media3.exoplayer.trackselection.TrackSelection;
 import androidx.media3.exoplayer.trackselection.TrackSelectionArray;
 import androidx.media3.exoplayer.upstream.BandwidthMeter;
+import androidx.media3.exoplayer.upstream.Allocator;
 import androidx.media3.exoplayer.upstream.CmcdConfiguration;
 import androidx.media3.exoplayer.upstream.DefaultAllocator;
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter;
@@ -140,6 +143,7 @@ import com.google.ads.interactivemedia.v3.api.ImaSdkFactory;
 import com.google.ads.interactivemedia.v3.api.ImaSdkSettings;
 import com.google.common.collect.ImmutableList;
 
+import java.lang.reflect.Method;
 import java.net.CookieHandler;
 import java.net.CookieManager;
 import java.net.CookiePolicy;
@@ -288,7 +292,9 @@ public class ReactExoplayerView extends FrameLayout implements
     private boolean hasVideoEnded = false;
 
     // Props from React
-    private Source source = new Source();
+    // volatile: RNVLoadControl.shouldContinueLoading reads this from the playback thread while the
+    // setters below run on the UI thread.
+    private volatile Source source = new Source();
     private boolean repeat;
     private String audioTrackType;
     private String audioTrackValue;
@@ -298,7 +304,7 @@ public class ReactExoplayerView extends FrameLayout implements
     private String textTrackValue;
     private boolean disableFocus;
     private boolean focusable = true;
-    private BufferingStrategy.BufferingStrategyEnum bufferingStrategy;
+    private volatile BufferingStrategy.BufferingStrategyEnum bufferingStrategy;
     private boolean disableDisconnectError;
     private boolean preventsDisplaySleepDuringVideoPlayback = true;
     private float mProgressUpdateInterval = 250.0f;
@@ -516,19 +522,18 @@ public class ReactExoplayerView extends FrameLayout implements
 
     private void updateControllerConfig() {
         if (exoPlayerView == null) return;
-        
+
         exoPlayerView.setControllerShowTimeoutMs(5000);
-        
         exoPlayerView.setControllerAutoShow(true);
         exoPlayerView.setControllerHideOnTouch(true);
-        
+
         updateControllerVisibility();
     }
 
     private void updateControllerVisibility() {
         if (exoPlayerView == null) return;
-            
-        exoPlayerView.setUseController(controls && !controlsConfig.getHideFullscreen());
+
+        exoPlayerView.setUseController(controls || isFullscreen);
     }
 
     private void openSettings() {
@@ -569,10 +574,6 @@ public class ReactExoplayerView extends FrameLayout implements
         builder.show();
     }
 
-    private void addPlayerControl() {
-        updateControllerConfig();
-    }
-
     /**
      * Update the layout
      * @param view  view needs to update layout
@@ -587,7 +588,7 @@ public class ReactExoplayerView extends FrameLayout implements
     }
 
     private void refreshControlsStyles() {
-        if (exoPlayerView == null || player == null || !controls) return;
+        if (exoPlayerView == null || player == null) return;
         updateControllerVisibility();
     }
 
@@ -626,56 +627,73 @@ public class ReactExoplayerView extends FrameLayout implements
         exoPlayerView.updateSurfaceView(viewType);
     }
 
-    private class RNVLoadControl extends DefaultLoadControl {
+    // Built with the Builder rather than a subclass: DefaultLoadControl's constructors are not stable
+    // across Media3 versions, and apps may resolve a newer Media3 than this library compiles against.
+    private static DefaultLoadControl buildLoadControl(BufferConfig config, DefaultAllocator allocator) {
+        return new DefaultLoadControl.Builder()
+                .setAllocator(allocator)
+                .setBufferDurationsMs(
+                        valueOrDefault(config.getMinBufferMs(), DefaultLoadControl.DEFAULT_MIN_BUFFER_MS),
+                        valueOrDefault(config.getMaxBufferMs(), DefaultLoadControl.DEFAULT_MAX_BUFFER_MS),
+                        valueOrDefault(config.getBufferForPlaybackMs(), DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS),
+                        valueOrDefault(config.getBufferForPlaybackAfterRebufferMs(), DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS))
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .setBackBuffer(
+                        valueOrDefault(config.getBackBufferDurationMs(), DefaultLoadControl.DEFAULT_BACK_BUFFER_DURATION_MS),
+                        DefaultLoadControl.DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME)
+                .build();
+    }
+
+    private static int valueOrDefault(int value, int defaultValue) {
+        return value != BufferConfig.Companion.getBufferConfigPropUnsetInt() ? value : defaultValue;
+    }
+
+    private static double valueOrDefault(double value, double defaultValue) {
+        return value != BufferConfig.Companion.getBufferConfigPropUnsetDouble() ? value : defaultValue;
+    }
+
+    // Applies bufferingStrategy on top of DefaultLoadControl. It wraps rather than extends it (see
+    // buildLoadControl) and forwards only methods whose signatures match across Media3 1.8-1.10; a
+    // LoadControl method that a newer Media3 starts calling would get the interface default instead.
+    //
+    // One method is deliberately not forwarded: shouldContinuePreloading takes a PlayerId in 1.9+ but
+    // not in 1.8, so no single declaration works on both. ExoPlayer only calls it once a preload
+    // configuration is set, which nothing here does, and the interface default logs a warning and
+    // returns false. Forward it (by reflection, like getAllocator below) if that ever changes.
+    private class RNVLoadControl implements LoadControl {
+        private final DefaultAllocator allocator = new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE);
+        private final DefaultLoadControl defaultLoadControl;
+        private final Runtime runtime = Runtime.getRuntime();
         private final int availableHeapInBytes;
-        private final Runtime runtime;
-        public RNVLoadControl(DefaultAllocator allocator, BufferConfig config) {
-            super(allocator,
-                    config.getMinBufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
-                            ? config.getMinBufferMs()
-                            : DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
-                    config.getMaxBufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
-                            ? config.getMaxBufferMs()
-                            : DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
-                    config.getBufferForPlaybackMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
-                            ? config.getBufferForPlaybackMs()
-                            : DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS ,
-                    config.getBufferForPlaybackAfterRebufferMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
-                            ? config.getBufferForPlaybackAfterRebufferMs()
-                            : DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
-                    -1,
-                    true,
-                    config.getBackBufferDurationMs() != BufferConfig.Companion.getBufferConfigPropUnsetInt()
-                            ? config.getBackBufferDurationMs()
-                            : DefaultLoadControl.DEFAULT_BACK_BUFFER_DURATION_MS,
-                    DefaultLoadControl.DEFAULT_RETAIN_BACK_BUFFER_FROM_KEYFRAME);
-            runtime = Runtime.getRuntime();
+        @Nullable private final Method defaultGetAllocatorForPlayer = findGetAllocatorForPlayer();
+        private boolean allocatorLookupFailureLogged = false;
+
+        RNVLoadControl(BufferConfig config) {
+            defaultLoadControl = buildLoadControl(config, allocator);
             ActivityManager activityManager = (ActivityManager) themedReactContext.getSystemService(ThemedReactContext.ACTIVITY_SERVICE);
-            double maxHeap = config.getMaxHeapAllocationPercent() != BufferConfig.Companion.getBufferConfigPropUnsetDouble()
-                    ? config.getMaxHeapAllocationPercent()
-                    : DEFAULT_MAX_HEAP_ALLOCATION_PERCENT;
+            double maxHeap = valueOrDefault(config.getMaxHeapAllocationPercent(), DEFAULT_MAX_HEAP_ALLOCATION_PERCENT);
             availableHeapInBytes = (int) Math.floor(activityManager.getMemoryClass() * maxHeap * 1024 * 1024);
         }
 
         @Override
-        public boolean shouldContinueLoading(long playbackPositionUs, long bufferedDurationUs, float playbackSpeed) {
+        public boolean shouldContinueLoading(LoadControl.Parameters parameters) {
             if (bufferingStrategy == BufferingStrategy.BufferingStrategyEnum.DisableBuffering) {
                 return false;
             } else if (bufferingStrategy == BufferingStrategy.BufferingStrategyEnum.DependingOnMemory) {
                 // The goal of this algorithm is to pause video loading (increasing the buffer)
                 // when available memory on device become low.
-                int loadedBytes = getAllocator().getTotalBytesAllocated();
+                int loadedBytes = allocator.getTotalBytesAllocated();
                 boolean isHeapReached = availableHeapInBytes > 0 && loadedBytes >= availableHeapInBytes;
                 if (isHeapReached) {
                     return false;
                 }
                 long usedMemory = runtime.totalMemory() - runtime.freeMemory();
                 long freeMemory = runtime.maxMemory() - usedMemory;
-                double minBufferMemoryReservePercent = source.getBufferConfig().getMinBufferMemoryReservePercent() != BufferConfig.Companion.getBufferConfigPropUnsetDouble()
-                        ? source.getBufferConfig().getMinBufferMemoryReservePercent()
-                        : ReactExoplayerView.DEFAULT_MIN_BUFFER_MEMORY_RESERVE;
-                long reserveMemory = (long) minBufferMemoryReservePercent * runtime.maxMemory();
-                long bufferedMs = bufferedDurationUs / (long) 1000;
+                double minBufferMemoryReservePercent = valueOrDefault(
+                        source.getBufferConfig().getMinBufferMemoryReservePercent(),
+                        DEFAULT_MIN_BUFFER_MEMORY_RESERVE);
+                long reserveMemory = (long) (minBufferMemoryReservePercent * runtime.maxMemory());
+                long bufferedMs = parameters.bufferedDurationUs / 1000;
                 if (reserveMemory > freeMemory && bufferedMs > 2000) {
                     // We don't have enough memory in reserve so we stop buffering to allow other components to use it instead
                     return false;
@@ -685,7 +703,82 @@ public class ReactExoplayerView extends FrameLayout implements
                 }
             }
             // "default" case or normal case for "DependingOnMemory"
-            return super.shouldContinueLoading(playbackPositionUs, bufferedDurationUs, playbackSpeed);
+            return defaultLoadControl.shouldContinueLoading(parameters);
+        }
+
+        // Media3 1.8 calls getAllocator() and 1.9+ calls getAllocator(PlayerId); both are declared,
+        // without @Override, so this compiles against either.
+        public Allocator getAllocator() {
+            return allocator;
+        }
+
+        // On 1.9+ DefaultLoadControl counts buffered bytes per player only through the allocator it
+        // hands out here, so returning the raw allocator would silently disable its byte limit. The
+        // method does not exist in the Media3 this library compiles against, hence the reflection.
+        public Allocator getAllocator(PlayerId playerId) {
+            if (defaultGetAllocatorForPlayer != null) {
+                try {
+                    return (Allocator) defaultGetAllocatorForPlayer.invoke(defaultLoadControl, playerId);
+                } catch (ReflectiveOperationException e) {
+                    DebugLog.w(TAG, "Falling back to the raw allocator: " + e);
+                }
+            } else if (!allocatorLookupFailureLogged) {
+                // Reaching this method at all means the runtime calls the PlayerId overload, so the
+                // lookup should have found it. Not finding it means DefaultLoadControl's byte limit
+                // is inactive; say so once rather than silently buffering by time alone.
+                allocatorLookupFailureLogged = true;
+                DebugLog.w(TAG, "DefaultLoadControl.getAllocator(PlayerId) not found; its buffered byte limit is disabled");
+            }
+            return allocator;
+        }
+
+        // Matched by signature rather than name, so it survives R8 renaming it in minified apps.
+        @Nullable
+        private Method findGetAllocatorForPlayer() {
+            for (Method method : DefaultLoadControl.class.getMethods()) {
+                Class<?>[] parameterTypes = method.getParameterTypes();
+                if (method.getReturnType() == Allocator.class
+                        && parameterTypes.length == 1
+                        && parameterTypes[0] == PlayerId.class) {
+                    return method;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public void onPrepared(PlayerId playerId) {
+            defaultLoadControl.onPrepared(playerId);
+        }
+
+        @Override
+        public void onTracksSelected(LoadControl.Parameters parameters, TrackGroupArray trackGroups, ExoTrackSelection[] trackSelections) {
+            defaultLoadControl.onTracksSelected(parameters, trackGroups, trackSelections);
+        }
+
+        @Override
+        public void onStopped(PlayerId playerId) {
+            defaultLoadControl.onStopped(playerId);
+        }
+
+        @Override
+        public void onReleased(PlayerId playerId) {
+            defaultLoadControl.onReleased(playerId);
+        }
+
+        @Override
+        public long getBackBufferDurationUs(PlayerId playerId) {
+            return defaultLoadControl.getBackBufferDurationUs(playerId);
+        }
+
+        @Override
+        public boolean retainBackBufferFromKeyframe(PlayerId playerId) {
+            return defaultLoadControl.retainBackBufferFromKeyframe(playerId);
+        }
+
+        @Override
+        public boolean shouldStartPlayback(LoadControl.Parameters parameters) {
+            return defaultLoadControl.shouldStartPlayback(parameters);
         }
     }
 
@@ -782,11 +875,7 @@ public class ReactExoplayerView extends FrameLayout implements
         self.trackSelector.setParameters(trackSelector.buildUponParameters()
                 .setMaxVideoBitrate(maxBitRate == 0 ? Integer.MAX_VALUE : maxBitRate));
 
-        DefaultAllocator allocator = new DefaultAllocator(true, C.DEFAULT_BUFFER_SEGMENT_SIZE);
-        RNVLoadControl loadControl = new RNVLoadControl(
-                allocator,
-                source.getBufferConfig()
-        );
+        LoadControl loadControl = new RNVLoadControl(source.getBufferConfig());
 
         long initialBitrate = source.getBufferConfig().getInitialBitrate();
         if (initialBitrate > 0) {
@@ -1050,18 +1139,21 @@ public class ReactExoplayerView extends FrameLayout implements
     }
 
     private void cleanupPlaybackService() {
+        ServiceConnection connection = playbackServiceConnection;
+        playbackServiceConnection = null;
+
         try {
             if(player != null && playbackServiceBinder != null) {
                 playbackServiceBinder.getService().unregisterPlayer(player);
             }
 
-            playbackServiceBinder = null;
-
-            if(playbackServiceConnection != null) {
-                themedReactContext.unbindService(playbackServiceConnection);
+            if(connection != null) {
+                themedReactContext.unbindService(connection);
             }
         } catch(Exception e) {
-            DebugLog.w(TAG, "Cloud not cleanup playback service");
+            DebugLog.w(TAG, "Could not clean up playback service");
+        } finally {
+            playbackServiceBinder = null;
         }
     }
 
@@ -1157,7 +1249,7 @@ public class ReactExoplayerView extends FrameLayout implements
             case CONTENT_TYPE_OTHER:
                 if ("asset".equals(uri.getScheme())) {
                     try {
-                        DataSource.Factory assetDataSourceFactory = DataSourceUtil.buildAssetDataSourceFactory(themedReactContext, uri);
+                        DataSource.Factory assetDataSourceFactory = DataSourceUtil.buildAssetDataSourceFactory(themedReactContext);
                         mediaSourceFactory = new ProgressiveMediaSource.Factory(assetDataSourceFactory);
                     } catch (Exception e) {
                         throw new IllegalStateException("cannot open input file:" + uri);
@@ -1284,10 +1376,7 @@ public class ReactExoplayerView extends FrameLayout implements
 
     private void releasePlayer() {
         if (player != null) {
-            if(playbackServiceBinder != null) {
-                playbackServiceBinder.getService().unregisterPlayer(player);
-                themedReactContext.unbindService(playbackServiceConnection);
-            }
+            cleanupPlaybackService();
 
             updateResumePosition();
             player.release();
@@ -1434,6 +1523,8 @@ public class ReactExoplayerView extends FrameLayout implements
     }
 
     private void updateResumePosition() {
+        // Listener callbacks can still reach this after releasePlayer() has cleared the player (see #4902).
+        if (player == null) return;
         resumeWindow = player.getCurrentMediaItemIndex();
         resumePosition = player.isCurrentMediaItemSeekable() ? Math.max(0, player.getCurrentPosition())
                 : C.TIME_UNSET;
@@ -1587,54 +1678,68 @@ public class ReactExoplayerView extends FrameLayout implements
     }
 
     private void videoLoaded() {
-        if(player != null) {
-            if (!player.isPlayingAd() && loadVideoStarted) {
-                loadVideoStarted = false;
-                if (audioTrackType != null) {
-                    setSelectedAudioTrack(audioTrackType, audioTrackValue);
-                }
-                if (videoTrackType != null) {
-                    setSelectedVideoTrack(videoTrackType, videoTrackValue);
-                }
-                if (textTrackType != null) {
-                    setSelectedTextTrack(textTrackType, textTrackValue);
-                }
-                Format videoFormat = player.getVideoFormat();
-                boolean isRotatedContent = videoFormat != null && (videoFormat.rotationDegrees == 90 || videoFormat.rotationDegrees == 270);
-                int width = videoFormat != null ? (isRotatedContent ? videoFormat.height : videoFormat.width) : 0;
-                int height = videoFormat != null ? (isRotatedContent ? videoFormat.width : videoFormat.height) : 0;
-                String trackId = videoFormat != null ? videoFormat.id : null;
+        // player can be null here: ListenerSet posts onEvents() on the main
+        // looper, and if the view is unmounted (releasePlayer() nulls player)
+        // before that posted message is dispatched, this fires against an
+        // already-released player. Most visible in feed-style UIs that
+        // mount/unmount <Video> on scroll or key-remount on source change.
+        // Fixes #4902.
+        if (player == null) return;
+        if (!isPlayingAd() && loadVideoStarted) {
+            loadVideoStarted = false;
+            if (audioTrackType != null) {
+                setSelectedAudioTrack(audioTrackType, audioTrackValue);
+            }
+            if (videoTrackType != null) {
+                setSelectedVideoTrack(videoTrackType, videoTrackValue);
+            }
+            if (textTrackType != null) {
+                setSelectedTextTrack(textTrackType, textTrackValue);
+            }
+            Format videoFormat = player.getVideoFormat();
+            boolean isRotatedContent = videoFormat != null && (videoFormat.rotationDegrees == 90 || videoFormat.rotationDegrees == 270);
+            int width = videoFormat != null ? (isRotatedContent ? videoFormat.height : videoFormat.width) : 0;
+            int height = videoFormat != null ? (isRotatedContent ? videoFormat.width : videoFormat.height) : 0;
+            String trackId = videoFormat != null ? videoFormat.id : null;
 
-                // Properties that must be accessed on the main thread
-                long duration = player.getDuration();
-                long currentPosition = player.getCurrentPosition();
-                ArrayList<Track> audioTracks = getAudioTrackInfo();
-                ArrayList<Track> textTracks  = getTextTrackInfo();
+            // Properties that must be accessed on the main thread
+            long duration = player.getDuration();
+            long currentPosition = player.getCurrentPosition();
+            ArrayList<Track> audioTracks = getAudioTrackInfo();
+            ArrayList<Track> textTracks  = getTextTrackInfo();
 
-                if (source.getContentStartTime() != -1) {
-                    ExecutorService es = Executors.newSingleThreadExecutor();
-                    es.execute(() -> {
-                        // To prevent ANRs caused by getVideoTrackInfo we run this on a different thread and notify the player only when we're done
-                        ArrayList<VideoTrack> videoTracks = getVideoTrackInfoFromManifest();
+            if (source.getContentStartTime() != -1) {
+                ExecutorService es = Executors.newSingleThreadExecutor();
+                es.execute(() -> {
+                    // To prevent ANRs caused by getVideoTrackInfo we run this on a different thread and notify the player only when we're done
+                    final ArrayList<VideoTrack> manifestTracks = getVideoTrackInfoFromManifest();
+                    // The rest reads the player and updates views, so it goes back to the main thread.
+                    mainHandler.post(() -> {
+                        if (player == null) return;
+                        ArrayList<VideoTrack> videoTracks = manifestTracks;
                         if (videoTracks != null) {
                             isUsingContentResolution = true;
+                        } else {
+                            // No representation matches contentStartTime (a VOD manifest, for example):
+                            // report the player's own tracks, as without contentStartTime.
+                            videoTracks = getVideoTrackInfo();
                         }
                         eventEmitter.onVideoLoad.invoke(duration, currentPosition, width, height,
-                                audioTracks, textTracks, videoTracks, trackId );
-                        
+                                audioTracks, textTracks, videoTracks, trackId);
+
                         updateSubtitleButtonVisibility();
                     });
-                    return;
-                }
-
-                ArrayList<VideoTrack> videoTracks = getVideoTrackInfo();
-
-                eventEmitter.onVideoLoad.invoke(duration, currentPosition, width, height,
-                        audioTracks, textTracks, videoTracks, trackId);
-
-                updateSubtitleButtonVisibility();
-                refreshControlsStyles();
+                });
+                return;
             }
+
+            ArrayList<VideoTrack> videoTracks = getVideoTrackInfo();
+
+            eventEmitter.onVideoLoad.invoke(duration, currentPosition, width, height,
+                    audioTracks, textTracks, videoTracks, trackId);
+
+            updateSubtitleButtonVisibility();
+            refreshControlsStyles();
         }
     }
 
@@ -1657,7 +1762,7 @@ public class ReactExoplayerView extends FrameLayout implements
         }
         TrackGroupArray groups = info.getTrackGroups(index);
         TrackSelectionArray selectionArray = player.getCurrentTrackSelections();
-        TrackSelection selection = selectionArray.get(C.TRACK_TYPE_AUDIO);
+        TrackSelection selection = selectionArray.get(index);
 
 
         for (int groupIndex = 0; groupIndex < groups.length; ++groupIndex) {
@@ -1718,6 +1823,7 @@ public class ReactExoplayerView extends FrameLayout implements
         return videoTracks;
     }
 
+    @WorkerThread
     private ArrayList<VideoTrack> getVideoTrackInfoFromManifest() {
         return this.getVideoTrackInfoFromManifest(0);
     }
@@ -1809,7 +1915,7 @@ public class ReactExoplayerView extends FrameLayout implements
         }
         
         TrackSelectionArray selectionArray = player.getCurrentTrackSelections();
-        TrackSelection selection = selectionArray.get(C.TRACK_TYPE_TEXT);
+        TrackSelection selection = selectionArray.get(index);
         TrackGroupArray groups = info.getTrackGroups(index);
 
         for (int groupIndex = 0; groupIndex < groups.length; ++groupIndex) {
@@ -1850,24 +1956,26 @@ public class ReactExoplayerView extends FrameLayout implements
         }
 
         TrackGroupArray groups = info.getTrackGroups(index);
-        
+        TrackSelectionArray selectionArray = player.getCurrentTrackSelections();
+        TrackSelection selection = selectionArray.get(index);
+
         for (int groupIndex = 0; groupIndex < groups.length; ++groupIndex) {
             TrackGroup group = groups.get(groupIndex);
             Format format = group.getFormat(0);
-            
-            // Create track without trying to determine selection status
+
             Track track = new Track();
             track.setIndex(groupIndex);
             track.setLanguage(format.language != null ? format.language : "unknown");
             track.setTitle(format.label != null ? format.label : "Track " + (groupIndex + 1));
-            track.setSelected(false); // Don't report selection status - let PlayerView handle it
+            // Report the actual selection state so JS stays in sync with the native picker
+            track.setSelected(selection != null && selection.getTrackGroup() == group);
             if (format.sampleMimeType != null) track.setMimeType(format.sampleMimeType);
             track.setBitrate(format.bitrate == Format.NO_VALUE ? 0 : format.bitrate);
-            
+
             tracks.add(track);
         }
-        
-        DebugLog.d(TAG, "getBasicAudioTrackInfo: returning " + tracks.size() + " audio tracks (no selection status)");
+
+        DebugLog.d(TAG, "getBasicAudioTrackInfo: returning " + tracks.size() + " audio tracks");
         return tracks;
     }
 
@@ -1884,19 +1992,21 @@ public class ReactExoplayerView extends FrameLayout implements
         }
         
         TrackGroupArray groups = info.getTrackGroups(index);
+        TrackSelectionArray selectionArray = player.getCurrentTrackSelections();
+        TrackSelection selection = selectionArray.get(index);
 
         for (int groupIndex = 0; groupIndex < groups.length; ++groupIndex) {
             TrackGroup group = groups.get(groupIndex);
             for (int trackIndex = 0; trackIndex < group.length; trackIndex++) {
                 Format format = group.getFormat(trackIndex);
-                
+
                 Track textTrack = new Track();
                 textTrack.setIndex(textTracks.size());
                 if (format.sampleMimeType != null) textTrack.setMimeType(format.sampleMimeType);
                 if (format.language != null) textTrack.setLanguage(format.language);
-                
+
                 boolean isExternal = format.id != null && format.id.startsWith("external-subtitle-");
-                
+
                 if (format.label != null && !format.label.isEmpty()) {
                     textTrack.setTitle(format.label);
                 } else if (isExternal) {
@@ -1904,8 +2014,9 @@ public class ReactExoplayerView extends FrameLayout implements
                 } else {
                     textTrack.setTitle("Track " + (textTracks.size() + 1));
                 }
-                
-                textTrack.setSelected(false); // Don't report selection status - let PlayerView handle it
+
+                // Report the actual selection state so JS stays in sync with the native picker (#4918)
+                textTrack.setSelected(isTrackSelected(selection, group, trackIndex));
                 textTracks.add(textTrack);
             }
         }
@@ -1918,7 +2029,11 @@ public class ReactExoplayerView extends FrameLayout implements
         }
 
         if (isPaused && isSeeking && !buffering) {
-            eventEmitter.onVideoSeek.invoke(player.getCurrentPosition(), seekPosition);
+            // Player events are delivered asynchronously, so this can run after releasePlayer()
+            // has already set `player` to null.
+            if (player != null) {
+                eventEmitter.onVideoSeek.invoke(player.getCurrentPosition(), seekPosition);
+            }
             isSeeking = false;
         }
 
@@ -2316,10 +2431,15 @@ public class ReactExoplayerView extends FrameLayout implements
                 if (textRendererIndex != C.INDEX_UNSET) {
                     TrackGroupArray groups = info.getTrackGroups(textRendererIndex);
                     boolean trackFound = false;
+                    // "index" counts the way getTextTrackInfo numbers the tracks reported
+                    // to JS: a flat position across all groups and their tracks. Comparing
+                    // against trackIndex (the position inside a group) only ever matched 0,
+                    // because text tracks are typically one group per track.
+                    int flatIndex = 0;
                     
                     for (int groupIndex = 0; groupIndex < groups.length; groupIndex++) {
                         TrackGroup group = groups.get(groupIndex);
-                        for (int trackIndex = 0; trackIndex < group.length; trackIndex++) {
+                        for (int trackIndex = 0; trackIndex < group.length; trackIndex++, flatIndex++) {
                             Format format = group.getFormat(trackIndex);
                             
                             boolean isMatch = false;
@@ -2329,7 +2449,7 @@ public class ReactExoplayerView extends FrameLayout implements
                                 isMatch = true;
                             } else if ("index".equals(type)) {
                                 int targetIndex = ReactBridgeUtils.safeParseInt(value, -1);
-                                if (targetIndex == trackIndex) {
+                                if (targetIndex == flatIndex) {
                                     isMatch = true;
                                 }
                             }
@@ -3317,6 +3437,7 @@ public class ReactExoplayerView extends FrameLayout implements
                     setFullscreen(false);
                 }
             }, controlsConfig);
+            refreshControlsStyles();
             eventEmitter.onVideoFullscreenPlayerWillPresent.invoke();
             if (fullScreenPlayerView != null) {
                 fullScreenPlayerView.show();
@@ -3329,7 +3450,10 @@ public class ReactExoplayerView extends FrameLayout implements
             if (fullScreenPlayerView != null) {
                 fullScreenPlayerView.dismiss();
                 reLayoutControls();
-                setControls(controls);
+                refreshControlsStyles();
+                if (!controls && exoPlayerView != null) {
+                    exoPlayerView.hideController();
+                }
             }
             UiThreadUtil.runOnUiThread(() -> {
                 eventEmitter.onVideoFullscreenPlayerDidDismiss.invoke();
@@ -3372,20 +3496,13 @@ public class ReactExoplayerView extends FrameLayout implements
      * Handling controls prop
      *
      * @param controls  Controls prop, if true enable controls, if false disable them
+     *                  Note: Controls are always visible in fullscreen mode, even if controls={false}
      */
     public void setControls(boolean controls) {
         this.controls = controls;
-        if (exoPlayerView != null) {
-            exoPlayerView.setUseController(controls);
-            // Additional configuration for proper touch handling
-            if (controls) {
-                exoPlayerView.setControllerAutoShow(true);
-                exoPlayerView.setControllerHideOnTouch(true);  // Show controls on touch, don't hide
-                exoPlayerView.setControllerShowTimeoutMs(5000);
-            }
-        }
-        if (controls) {
-            addPlayerControl();
+        boolean shouldShowControls = controls || isFullscreen;
+        if (shouldShowControls) {
+            updateControllerConfig();
         }
         refreshControlsStyles();
     }
@@ -3422,6 +3539,9 @@ public class ReactExoplayerView extends FrameLayout implements
 
     public void setControlsStyles(ControlsConfig controlsStyles) {
         controlsConfig = controlsStyles;
+        if (exoPlayerView != null) {
+            exoPlayerView.setHideLiveBadge(controlsConfig.getHideLiveBadge());
+        }
         refreshControlsStyles();
     }
     

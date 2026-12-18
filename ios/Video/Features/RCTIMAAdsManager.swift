@@ -6,16 +6,18 @@
         private weak var _video: RCTVideo?
         private var _isPictureInPictureActive: () -> Bool
 
-        /* Entry point for the SDK. Used to make ad requests. */
+        /** Entry point for the SDK. Used to make ad requests. */
         private var adsLoader: IMAAdsLoader!
-        /* Main point of interaction with the SDK. Created by the SDK as the result of an ad request. */
+        /** Main point of interaction with the SDK. Created by the SDK as the result of an ad request. */
         private var adsManager: IMAAdsManager!
-        /* References the stream manager from the IMA DAI SDK after successfully loading the DAI stream. */
+        /** References the stream manager from the IMA DAI SDK after successfully loading the DAI stream. */
         private var streamManager: IMAStreamManager?
-        /* Ad container view for DAI - stored to ensure proper z-ordering */
+        /** Ad container view for DAI - stored to ensure proper z-ordering */
         private var daiAdContainerView: UIView?
-        /* Picture-in-Picture proxy for DAI - stored to ensure proper Picture-in-Picture support */
+        /** Picture-in-Picture proxy for DAI - stored to ensure proper Picture-in-Picture support */
         private var pipProxy: IMAPictureInPictureProxy?
+        /** Set by releaseAds(). An ad request that completes afterwards is destroyed instead of started. */
+        private var isReleased = false
 
         init(video: RCTVideo!, isPictureInPictureActive: @escaping () -> Bool) {
             _video = video
@@ -32,6 +34,7 @@
             }
             adsLoader = IMAAdsLoader(settings: settings)
             adsLoader.delegate = self
+            isReleased = false
         }
 
         func setupDaiLoader() {
@@ -44,14 +47,24 @@
             }
             adsLoader = IMAAdsLoader(settings: settings)
             adsLoader.delegate = self
+            isReleased = false
         }
 
         func requestAds() {
             guard let _video else { return }
             // fixes RCTVideo --> RCTIMAAdsManager --> IMAAdsLoader --> IMAAdDisplayContainer --> RCTVideo memory leak.
-            let adContainerView = UIView(frame: _video.bounds)
+            let adContainerView = UIView()
             adContainerView.backgroundColor = .clear
             _video.addSubview(adContainerView)
+
+            // Enable Auto Layout to ensure the ad container resizes with the video view.
+            adContainerView.translatesAutoresizingMaskIntoConstraints = false
+            NSLayoutConstraint.activate([
+                adContainerView.topAnchor.constraint(equalTo: _video.topAnchor),
+                adContainerView.bottomAnchor.constraint(equalTo: _video.bottomAnchor),
+                adContainerView.leadingAnchor.constraint(equalTo: _video.leadingAnchor),
+                adContainerView.trailingAnchor.constraint(equalTo: _video.trailingAnchor),
+            ])
 
             // Create ad display container for ad rendering.
             let adDisplayContainer = IMAAdDisplayContainer(adContainer: adContainerView, viewController: _video.reactViewController())
@@ -135,6 +148,7 @@
         }
 
         func releaseAds() {
+            isReleased = true
             // CSAI
             if let adsManager {
                 // Destroy AdsManager may be delayed for a few milliseconds
@@ -143,6 +157,7 @@
                 adsManager.volume = 0
                 adsManager.pause()
                 adsManager.destroy()
+                self.adsManager = nil
             }
 
             // DAI
@@ -167,6 +182,12 @@
         // MARK: - IMAAdsLoaderDelegate
 
         func adsLoader(_: IMAAdsLoader, adsLoadedWith adsLoadedData: IMAAdsLoadedData) {
+            // The view was removed while the ad request was in flight: don't start an ad nobody can see (#4866).
+            if isReleased {
+                adsLoadedData.adsManager?.destroy()
+                adsLoadedData.streamManager?.destroy()
+                return
+            }
             guard let _video else { return }
 
             // Check if this is a stream manager (DAI) or ads manager (CSAI)

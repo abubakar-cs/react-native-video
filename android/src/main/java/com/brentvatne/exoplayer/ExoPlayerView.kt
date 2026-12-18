@@ -99,6 +99,11 @@ class ExoPlayerView @JvmOverloads constructor(context: Context, attrs: Attribute
         requestLayout()
     }
 
+    // The LIVE badge was removed in this fork; kept as a no-op so upstream's
+    // controlsStyles.hideLiveBadge plumbing (v6.20.0, #5102) still compiles.
+    @Suppress("UNUSED_PARAMETER")
+    fun setHideLiveBadge(hide: Boolean) = Unit
+
     fun setIsInPictureInPictureMode(isInPip: Boolean) {
         isInPipMode = isInPip
     }
