@@ -109,6 +109,9 @@ class ExoPlayerView @JvmOverloads constructor(context: Context, attrs: Attribute
 
     fun setIsInPictureInPictureMode(isInPip: Boolean) {
         isInPipMode = isInPip
+        // The default controller must never appear in the PiP window or while the view is being
+        // re-attached after PiP; restore only what the `controls` prop asked for.
+        applyUseController()
     }
 
     fun setSubtitleStyle(style: SubtitleStyle) {
@@ -206,9 +209,22 @@ class ExoPlayerView @JvmOverloads constructor(context: Context, attrs: Attribute
         }
     }
 
+    private var requestedUseController: Boolean = false
+
+    private fun applyUseController() {
+        val enabled = requestedUseController && !isInPipMode
+        if (playerView.useController != enabled) {
+            playerView.useController = enabled
+        }
+        if (!enabled) {
+            playerView.hideController()
+        }
+    }
+
     fun setUseController(useController: Boolean) {
-        playerView.useController = useController
-        if (useController) {
+        requestedUseController = useController
+        applyUseController()
+        if (useController && !isInPipMode) {
             // Ensure proper touch handling when controls are enabled
             playerView.controllerAutoShow = true
             playerView.controllerHideOnTouch = true
@@ -218,6 +234,7 @@ class ExoPlayerView @JvmOverloads constructor(context: Context, attrs: Attribute
     }
 
     fun showController() {
+        if (!playerView.useController) return
         playerView.showController()
     }
 

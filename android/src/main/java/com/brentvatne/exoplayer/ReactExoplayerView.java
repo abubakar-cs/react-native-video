@@ -533,7 +533,10 @@ public class ReactExoplayerView extends FrameLayout implements
     private void updateControllerVisibility() {
         if (exoPlayerView == null) return;
 
-        exoPlayerView.setUseController(controls || isFullscreen);
+        // Native controls are opt-in via the `controls` prop only. Fullscreen used to force them on,
+        // and the PiP-exit fullscreen bounce (setIsInPictureInPicture(false)) then flashed the
+        // default controller for ~200ms over the app's own UI.
+        exoPlayerView.setUseController(controls);
     }
 
     private void openSettings() {
